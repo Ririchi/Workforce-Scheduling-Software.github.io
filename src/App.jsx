@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { initAuthPersistence, loginEmployee, logoutEmployee, fromAuthEmail } from './authBridge.js';
+import AuthMigrationPanel from './AuthMigrationPanel.jsx';
 import { getFirestore, doc, setDoc, getDoc, getDocs, onSnapshot, collection, query, updateDoc, deleteDoc, runTransaction, deleteField } from 'firebase/firestore';
 import {
   Home, UserCog, CalendarRange, ArrowLeftRight, Clock, LayoutGrid, Download, Upload, LogIn, LogOut,
@@ -24,17 +26,17 @@ const PALETTE = [
 ];
 
 const INITIAL_EMPLOYEES = [
-  { id: "Y04409", name: "謝承穎", role: "0", labor: "N", password: "" },
+  { id: "Y04409", name: "謝承穎", role: "0", labor: "N" },
   { id: "SEP1", isSeparator: true },
-  { id: "Y06100", name: "陳麗珺", role: "0", labor: "N", password: "123" },
-  { id: "Y00243", name: "黃永成", role: "1", labor: "N", password: "" },
+  { id: "Y06100", name: "陳麗珺", role: "0", labor: "N" },
+  { id: "Y00243", name: "黃永成", role: "1", labor: "N" },
   { id: "SEP2", isSeparator: true },
-  { id: "Y00326", name: "沈倩如", role: "1", labor: "Y", password: "" },
-  { id: "Y08215", name: "王玟璇", role: "1", labor: "Y", password: "" },
+  { id: "Y00326", name: "沈倩如", role: "1", labor: "Y" },
+  { id: "Y08215", name: "王玟璇", role: "1", labor: "Y" },
   { id: "SEP_NC", isSeparator: true },
-  { id: "E1", name: "夜診18", role: "2", labor: "N", password: "", isNightClinic: true },
-  { id: "E2", name: "夜診18.5", role: "2", labor: "N", password: "", isNightClinic: true },
-  { id: "E3", name: "夜診支援", role: "2", labor: "N", password: "", isNightClinic: true }
+  { id: "E1", name: "夜診18", role: "2", labor: "N", isNightClinic: true },
+  { id: "E2", name: "夜診18.5", role: "2", labor: "N", isNightClinic: true },
+  { id: "E3", name: "夜診支援", role: "2", labor: "N", isNightClinic: true }
 ];
 
 const INITIAL_SHIFTS = [
@@ -1736,8 +1738,8 @@ const RecordsView = ({ currentUser, swapRequests, onAction, onApprove, setReject
   );
 };
 
-const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, onExportFullBackup, onImportFullBackup }) => {
-  const [formData, setFormData] = useState({ id: '', name: '', role: '1', labor: 'N', campus: '斗六', password: '' });
+const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, onExportFullBackup, onImportFullBackup, currentUser, mainDocRef }) => {
+  const [formData, setFormData] = useState({ id: '', name: '', role: '1', labor: 'N', campus: '斗六' });
   const [editingId, setEditingId] = useState(null);
   const [draggedIdx, setDraggedIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -1773,9 +1775,10 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
   };
 
   const handleExport = () => {
-    let csv = "\ufeff員編,姓名,角色(0:管理1:藥師2:書記3:藥庫),適用勞基法(Y/N),密碼,院區\n";
+    // 名冊匯出不含密碼（密碼改由 Firebase Authentication 保管）
+    let csv = "\ufeff員編,姓名,角色(0:管理1:藥師2:書記3:藥庫),適用勞基法(Y/N),院區\n";
     employees.filter(e => !e.isSeparator).forEach(emp => {
-      csv += `${emp.id},${emp.name},${emp.role},${emp.labor},${emp.password || ''},${getCampus(emp)}\n`;
+      csv += `${emp.id},${emp.name},${emp.role},${emp.labor},${getCampus(emp)}\n`;
     });
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const link = document.createElement("a");
@@ -1791,8 +1794,11 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
     reader.onload = (ev) => {
       const rows = ev.target.result.split(/\r?\n/).map(r => r.trim()).filter(Boolean).slice(1);
       const parsedRows = rows.map(r => {
-        const [id, name, role, labor, pwd, campus] = r.split(',');
-        return { id, name, role, labor, pwd, campus: (campus || '').trim() === '虎尾' ? '虎尾' : '斗六' };
+        // 相容新舊格式：舊版 6 欄（第 5 欄是密碼，忽略），新版 5 欄
+        const cols = r.split(',');
+        const [id, name, role, labor] = cols;
+        const campus = cols.length >= 6 ? cols[5] : cols[4];
+        return { id, name, role, labor, campus: (campus || '').trim() === '虎尾' ? '虎尾' : '斗六' };
       }).filter(r => r.id && r.name);
 
       // 💡 修正：以 Firestore 最新清單為基礎新增，避免匯入時把別人剛新增/編輯的人員蓋掉
@@ -1800,10 +1806,10 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
         let addedCount = 0;
         const existingIds = new Set(latest.map(emp => emp.id));
         const nextEmployees = [...latest];
-        parsedRows.forEach(({ id, name, role, labor, pwd, campus }) => {
+        parsedRows.forEach(({ id, name, role, labor, campus }) => {
           if (!existingIds.has(id)) {
             const isNC = (id === "E1" || id === "E2" || id === "E3" || name.includes("夜診"));
-            nextEmployees.push({ id, name, role: role || '1', labor: labor || 'N', campus: campus || '斗六', password: pwd || "", isNightClinic: isNC });
+            nextEmployees.push({ id, name, role: role || '1', labor: labor || 'N', campus: campus || '斗六', isNightClinic: isNC });
             existingIds.add(id);
             addedCount++;
           }
@@ -1820,11 +1826,16 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
 
   return (
     <div className="p-4 max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 font-sans">
+      <div className="lg:col-span-12">
+        <AuthMigrationPanel app={app} db={db} mainDocRef={mainDocRef} employees={employees} currentUser={currentUser} />
+      </div>
       <div className="lg:col-span-4 bg-white p-5 rounded-3xl shadow border h-fit">
         <h2 className="text-lg font-black mb-4 flex items-center gap-2 text-gray-800"><UserCog size={20}/> 人員管理</h2>
         <form className="space-y-3" onSubmit={(e) => {
           e.preventDefault();
-          const submittedData = { ...formData };
+          // 不寫入任何密碼欄位
+          // eslint-disable-next-line no-unused-vars
+          const { password: _pwd, ...submittedData } = formData;
           const isEditing = !!editingId;
           // 💡 修正核心：新增/編輯人員一律以 Firestore 「當下最新」的清單為基礎操作
           // 不再使用本地(可能過時)的 employees 陣列直接覆寫，杜絕「剛新增的人被別人洗掉」的問題
@@ -1841,7 +1852,7 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
             return [...latest, submittedData];
           });
           setEditingId(null);
-          setFormData({id: '', name: '', role: '1', labor: 'N', campus: '斗六', password: ''});
+          setFormData({id: '', name: '', role: '1', labor: 'N', campus: '斗六'});
         }}>
           <div className="grid grid-cols-2 gap-2">
             <input className="border p-2 rounded-xl text-sm font-mono outline-none" placeholder="員編" value={formData.id} onChange={e => setFormData({...formData, id: e.target.value})} disabled={!!editingId} />
@@ -1867,7 +1878,6 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
               <option value="虎尾">虎尾院區（僅員工資料建置，不可登入）</option>
             </select>
           </div>
-          <input className="w-full border p-2 rounded-xl text-sm outline-none font-mono" placeholder="初始密碼/備註" value={formData.password} onChange={e => setFormData({...formData, password: e.target.value})} />
           <button className={`w-full py-2 rounded-xl text-white font-bold shadow transition-all ${editingId ? 'bg-orange-500' : 'bg-blue-600'}`}>{editingId ? '更新帳號' : '新增帳號'}</button>
           <hr className="my-2" />
           <div className="grid grid-cols-2 gap-2">
@@ -1923,9 +1933,9 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
                         <span className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-black ${getCampus(emp) === '虎尾' ? 'bg-rose-100 text-rose-600' : 'bg-emerald-100 text-emerald-600'}`}>
                           {getCampus(emp)}院區
                         </span>
-                        {emp.password === "" && (
-                          <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-600" title="下次登入時需先設定新密碼">
-                            尚未設定密碼
+                        {typeof emp.password === 'string' && emp.password !== '' && (
+                          <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-red-100 text-red-600" title="這位同仁的密碼還存在名冊中，請按上方「開始轉換」或請同仁登入一次">
+                            尚未轉換帳號
                           </span>
                         )}
                       </td>
@@ -1935,16 +1945,7 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
                     {!emp.isSeparator && (
                       <>
                         <button onClick={() => { setEditingId(emp.id); setFormData({ ...emp, campus: getCampus(emp) }); }} className="text-blue-500 text-xs font-black mr-3">編輯</button>
-                        <button
-                          onClick={() => {
-                            if (!window.confirm(`確定要重設「${emp.name}」的密碼嗎？\n重設後該員工下次登入時，輸入的任何密碼都會被設為新密碼。`)) return;
-                            updateEmployees(latest => latest.map(e => e.id === emp.id ? { ...e, password: "" } : e));
-                          }}
-                          title="重設密碼（清空，下次登入自動設定新密碼）"
-                          className="text-amber-500 text-xs font-black mr-3 hover:text-amber-700 inline-flex items-center gap-1"
-                        >
-                          <ResetPasswordIcon size={12}/> 重設密碼
-                        </button>
+                        {/* 忘記密碼：同仁聯絡門診組長 → 管理員在 Firebase 主控台刪除帳號（見上方面板） */}
                       </>
                     )}
                     <button onClick={() => setDeleteTarget(emp)} className="text-red-400 hover:text-red-600 transition-all"><Trash2 size={16}/></button>
@@ -3661,8 +3662,36 @@ const App = () => {
     if (hasMeta) await saveMeta(metaUpdates);
   };
 
-  useEffect(() => {const initAuth = async () => { try {if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {await signInWithCustomToken(auth, __initial_auth_token);} else {await signInAnonymously(auth);}} catch (err) {console.warn("驗證不匹配:", err);await signInAnonymously(auth);}};initAuth();
-}, []);
+  // 💡 改用 Firebase Authentication（Email/密碼）。沒有登入者時自動匿名登入，公開頁面照常可看。
+  const [authUser, setAuthUser] = useState(null);
+  useEffect(() => {
+    let unsub = () => {};
+    (async () => {
+      await initAuthPersistence(auth); // 只保留在這個分頁，關閉分頁即登出（公用電腦）
+      unsub = onAuthStateChanged(auth, async (u) => {
+        setAuthUser(u);
+        if (!u) {
+          try { await signInAnonymously(auth); } catch (err) { console.warn('匿名登入失敗:', err); }
+        }
+      });
+    })();
+    return () => unsub();
+  }, []);
+
+  // 重新整理後恢復登入者；名冊變動時同步更新 currentUser（例如角色被調整、被刪除）
+  useEffect(() => {
+    if (!authUser || authUser.isAnonymous || !authUser.email) return;
+    const id = fromAuthEmail(authUser.email).toUpperCase();
+    const emp = employees.find(e => e.id === id && !e.isSeparator && !e.isNightClinic);
+    if (emp) {
+      setCurrentUser(emp);
+      setIsLoggedIn(true);
+    } else if (employees.length > 0) {
+      logoutEmployee(auth);
+      setIsLoggedIn(false);
+      setCurrentUser(null);
+    }
+  }, [authUser, employees]);
 
   // 💡 監聽 meta 主文件 (員工/班別/假日/人日規則/換班紀錄/預假全域設定)
   useEffect(() => {
@@ -3842,41 +3871,11 @@ const App = () => {
   };
 
 const handleLoginAction = async (id, pwd) => {
-  const emp = employees.find(e => e.id === id);
-  if (!emp) { alert("無此員編權限。"); return; }
-  if (getCampus(emp) === '虎尾') { alert("此帳號屬於虎尾院區，目前未開放登入系統。"); return; }
-
-  // 💡 修正核心：不再依賴「本地可能過期的 employees 陣列」判斷密碼，
-  // 一律用 transaction 讀取雲端當下最新的那一筆資料來驗證/設定密碼，
-  // 這樣即使有其他人剛好也在修改別的員工資料，也不會互相干擾、更不會讓密碼「無端變動」。
-  let loginResult = null;
-  try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(mainDocRef);
-      const latestEmployees = (snap.exists() && snap.data().employees) ? snap.data().employees : employees;
-      const latestEmp = latestEmployees.find(e => e.id === id);
-      if (!latestEmp) { loginResult = { ok: false, msg: "無此員編權限。" }; return; }
-      if (getCampus(latestEmp) === '虎尾') { loginResult = { ok: false, msg: "此帳號屬於虎尾院區，目前未開放登入系統。" }; return; }
-
-      if (latestEmp.password === "" || latestEmp.password === pwd) {
-        if (latestEmp.password === "" && pwd !== "") {
-          // 首次登入自動設定密碼：只更新這一位員工，其餘人完全不受影響
-          const nextEmployees = latestEmployees.map(e => e.id === latestEmp.id ? { ...e, password: pwd } : e);
-          tx.set(mainDocRef, { employees: nextEmployees }, { merge: true });
-          loginResult = { ok: true, emp: { ...latestEmp, password: pwd } };
-        } else {
-          loginResult = { ok: true, emp: latestEmp };
-        }
-      } else {
-        loginResult = { ok: false, msg: "密碼錯誤！" };
-      }
-    });
-  } catch (error) {
-    console.error("登入 Transaction 失敗:", error);
-    loginResult = { ok: false, msg: "登入時發生錯誤，請重新嘗試。" };
-  }
-
-  if (!loginResult || !loginResult.ok) { alert(loginResult?.msg || "登入失敗。"); return; }
+  // 💡 改用 Firebase Authentication：帳號 = 員編@ylh.gov.tw，密碼在背後自動補字串（短密碼也能用）。
+  // 首次登入（或管理員在主控台刪除帳號後）輸入的密碼，會自動成為新密碼。
+  const loginResult = await loginEmployee({ auth, db, mainDocRef, empId: id, pwd });
+  if (!loginResult.ok) { alert(loginResult.msg || "登入失敗。"); return; }
+  if (loginResult.firstTime) alert("已完成首次登入，剛才輸入的密碼就是您的密碼，請牢記。");
 
   setCurrentUser(loginResult.emp);
   setIsLoggedIn(true);
@@ -4329,7 +4328,7 @@ const handleParticipantApprove = (reqId) => {
         handlePageChange={handlePageChange} 
         isLoggedIn={isLoggedIn} 
         currentUser={currentUser} 
-        handleLogout={()=>{setIsLoggedIn(false); setCurrentUser(null); setCurrentPage('home');}} 
+        handleLogout={async ()=>{ await logoutEmployee(auth); setIsLoggedIn(false); setCurrentUser(null); setCurrentPage('home');}} 
         exportScheduleCSV={exportScheduleCSV} 
         swapRequests={swapRequests} 
         isDirty={isDirty}
@@ -4351,7 +4350,7 @@ const handleParticipantApprove = (reqId) => {
             case 'home': return <ScheduleTableView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} cellColors={cellColors} daysInMonth={daysInMonth} swapRequests={swapRequests} currentPage={currentPage} currentUser={currentUser} />;
             case 'rotation': return <RotationView rotationDocRef={rotationDocRef} rotationLogColRef={rotationLogColRef} rotationDraftRef={rotationDraftRef} schedule={schedule} setRotationDirty={setRotationDirty} currentUser={currentUser} isAdmin={isLoggedIn && currentUser?.role === '0'} employees={employees} activeEmployees={activeEmployees} currentMonth={currentMonth} shiftTimeTable={shiftTimeTable} />;
             case 'shiftTimes': return <ShiftTimeTableView shiftTimeTable={shiftTimeTable} updateShiftTimeTable={updateShiftTimeTable} isAdmin={isLoggedIn && currentUser?.role === '0'} />;
-            case 'account': return <AccountManagementView employees={employees} updateEmployees={updateEmployees} setDeleteTarget={setDeleteTarget} onExportFullBackup={handleExportFullBackup} onImportFullBackup={handleImportFullBackup} />;
+            case 'account': return <AccountManagementView employees={employees} updateEmployees={updateEmployees} setDeleteTarget={setDeleteTarget} currentUser={currentUser} mainDocRef={mainDocRef} onExportFullBackup={handleExportFullBackup} onImportFullBackup={handleImportFullBackup} />;
             case 'shifts': return <ShiftsManagementView shifts={shifts} updateShifts={updateShifts} holidays={holidays} updateHolidays={updateHolidays} setDeleteShiftTarget={setDeleteShiftTarget} personDayRules={personDayRules} updatePersonDayRules={updatePersonDayRules} />;
             case 'swap': return <ScheduleTableView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} cellColors={cellColors} daysInMonth={daysInMonth} onCellClick={handleSwapApply} swapRequests={swapRequests} currentPage={currentPage} currentUser={currentUser} swapTarget={swapTarget} handleSwapBack={handleSwapBack} isCycleEnd={isCycleEnd}/>;
             case 'records': return <RecordsView currentUser={currentUser} swapRequests={swapRequests} onAction={handleRecordAction} onApprove={handleParticipantApprove} setRejectingReq={setRejectingReq} schedule={schedule} currentMonth={currentMonth} />;
@@ -4511,6 +4510,7 @@ const LoginPage = ({ employees, onLogin }) => {
             <button onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-4 text-gray-400">{showPassword ? <Eye size={18}/> : <EyeOff size={18}/>}</button>
           </div>
           <button onClick={triggerLogin} className="w-full bg-blue-600 text-white p-3 rounded-2xl font-black shadow transition-all transform active:scale-95">進入系統</button>
+          <div className="text-xs text-gray-400 font-bold pt-1">忘記密碼？請聯絡門診組長</div>
         </div>
       </div>
       <div className="mt-12 text-[11px] text-gray-400 font-bold tracking-wider">© 2026 NTUH Yunlin Pharmacy - V1.11</div>
