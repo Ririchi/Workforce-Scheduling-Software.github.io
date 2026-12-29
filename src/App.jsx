@@ -676,29 +676,53 @@ const ScheduleTableView = ({ currentMonth, employees, schedule, cellColors, days
 
 // 💡 各班別上班時段：不需登入即可檢視，管理員可編輯（新增/修改/刪除班別、區塊）
 
-// KPI 欄位編輯：輸入完離開欄位才儲存（避免每打一個字就寫入雲端）
-const KpiItemEditor = ({ item, isAdmin, onChange, onDelete, showName }) => (
-  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 py-1">
-    {showName && <span className="font-black text-teal-700 text-sm w-24 flex-none">{item.name}</span>}
-    {KPI_FIELDS.map(fd => (
-      <label key={fd.key} className="flex items-center gap-1 text-xs font-bold text-gray-500">
-        {fd.label}
-        {isAdmin ? (
-          <input
-            key={`${item.id}-${fd.key}-${item[fd.key]}`}
-            type="number" step="any" defaultValue={item[fd.key] === '' || item[fd.key] === undefined ? '' : item[fd.key]}
-            onClick={e => e.stopPropagation()}
-            onBlur={e => { const v = e.target.value.trim(); const nv = v === '' ? '' : parseFloat(v); if (nv !== item[fd.key]) onChange({ ...item, [fd.key]: nv }); }}
-            className="w-16 border rounded-lg px-1.5 py-0.5 text-center font-mono text-sm text-gray-800 focus:border-teal-400 outline-none"
-          />
-        ) : (
-          <span className="font-mono text-sm text-gray-800 w-10 text-center">{item[fd.key] === '' || item[fd.key] === undefined ? '-' : item[fd.key]}</span>
-        )}
-      </label>
-    ))}
-    {isAdmin && onDelete && <button onClick={(e) => { e.stopPropagation(); onDelete(item.id); }} title="刪除此 KPI 項目" className="text-red-300 hover:text-red-500"><Trash2 size={14} /></button>}
-  </div>
-);
+// KPI 欄位編輯：管理員改完數字後，按「儲存」才寫入雲端（有未儲存的變更會顯示橘色提示）
+const KpiItemEditor = ({ item, isAdmin, onChange, onDelete, showName }) => {
+  const toStr = (v) => (v === '' || v === undefined || v === null) ? '' : String(v);
+  const [draft, setDraft] = useState(() => Object.fromEntries(KPI_FIELDS.map(fd => [fd.key, toStr(item[fd.key])])));
+  const sig = KPI_FIELDS.map(fd => toStr(item[fd.key])).join('|');
+  useEffect(() => { setDraft(Object.fromEntries(KPI_FIELDS.map(fd => [fd.key, toStr(item[fd.key])]))); }, [sig]);
+  const dirty = KPI_FIELDS.some(fd => draft[fd.key].trim() !== toStr(item[fd.key]));
+  const save = (ev) => {
+    ev && ev.stopPropagation();
+    const next = { ...item };
+    for (const fd of KPI_FIELDS) {
+      const v = draft[fd.key].trim();
+      if (v === '') { next[fd.key] = ''; continue; }
+      const n = parseFloat(v);
+      if (isNaN(n)) { alert(`「${fd.label}」請輸入數字。`); return; }
+      next[fd.key] = n;
+    }
+    onChange(next);
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 py-1" onClick={e => e.stopPropagation()}>
+      {showName && <span className="font-black text-teal-700 text-sm w-24 flex-none">{item.name}</span>}
+      {KPI_FIELDS.map(fd => (
+        <label key={fd.key} className="flex items-center gap-1 text-xs font-bold text-gray-500">
+          {fd.label}
+          {isAdmin ? (
+            <input
+              type="text" inputMode="decimal" value={draft[fd.key]}
+              onChange={e => setDraft(p => ({ ...p, [fd.key]: e.target.value }))}
+              onKeyDown={e => { if (e.key === 'Enter') save(e); }}
+              className={`w-16 border-2 rounded-lg px-1.5 py-0.5 text-center font-mono text-sm text-gray-800 bg-white outline-none focus:border-teal-500 ${draft[fd.key].trim() !== toStr(item[fd.key]) ? 'border-orange-300' : 'border-gray-200'}`}
+            />
+          ) : (
+            <span className="font-mono text-sm text-gray-800 w-10 text-center">{toStr(item[fd.key]) === '' ? '-' : item[fd.key]}</span>
+          )}
+        </label>
+      ))}
+      {isAdmin && (
+        <button onClick={save} disabled={!dirty}
+          className={`px-3 py-1 rounded-lg text-xs font-black transition-all ${dirty ? 'bg-orange-500 text-white shadow hover:bg-orange-600' : 'bg-gray-100 text-gray-300 cursor-default'}`}>
+          {dirty ? '儲存' : '已儲存'}
+        </button>
+      )}
+      {isAdmin && onDelete && <button onClick={(e) => { e.stopPropagation(); onDelete(item.id); }} title="刪除此 KPI 項目" className="text-red-300 hover:text-red-500"><Trash2 size={14} /></button>}
+    </div>
+  );
+};
 
 const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpiItems = [], updateKpiItems }) => {
   // 點選某個班別會展開它的每日 KPI
@@ -823,6 +847,7 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
                         <th className="p-3">休息時間</th>
                         <th className="p-3">下班時間</th>
                         <th className="p-3">上班時數</th>
+                        <th className="p-3 w-20">KPI</th>
                         {isAdmin && <th className="p-3 w-16"></th>}
                       </tr>
                     </thead>
@@ -858,6 +883,11 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
                               )}
                             </td>
                           ))}
+                          <td className="p-3">
+                            <span className={`inline-flex items-center gap-0.5 px-2 py-1 rounded-full text-[11px] font-black border ${rowKpi.length === 0 ? 'bg-gray-50 text-gray-300 border-gray-200' : kpiOpen ? 'bg-teal-600 text-white border-teal-600' : 'bg-teal-50 text-teal-700 border-teal-200'}`}>
+                              KPI {kpiOpen ? <ChevronUp size={13}/> : <ChevronDown size={13}/>}
+                            </span>
+                          </td>
                           {isAdmin && (
                             <td className="p-3" onClick={e => e.stopPropagation()}>
                               <div className="flex items-center justify-center gap-2">
@@ -875,7 +905,7 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
                         </tr>
                         {kpiOpen && (
                           <tr className="bg-teal-50/60">
-                            <td colSpan={isAdmin ? 6 : 5} className="px-4 py-2 text-left">
+                            <td colSpan={isAdmin ? 7 : 6} className="px-4 py-2 text-left">
                               <div className="text-[11px] font-black text-teal-700 mb-0.5">每日 KPI（依上班天數換算）</div>
                               {rowKpi.length === 0
                                 ? <div className="text-xs text-gray-400 font-bold">此班別沒有對應的 KPI{isAdmin ? '（可到頁面最下方「其他 KPI 項目」新增，名稱需與班別名稱相同）' : ''}</div>
@@ -887,7 +917,7 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
                         );
                       })}
                       {section.rows.length === 0 && (
-                        <tr><td colSpan={isAdmin ? 6 : 5} className="p-6 text-center text-gray-300 italic font-bold">尚無資料</td></tr>
+                        <tr><td colSpan={isAdmin ? 7 : 6} className="p-6 text-center text-gray-300 italic font-bold">尚無資料</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -2557,46 +2587,46 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
       </div>
       <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
         <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">① 各班別天數</div>
-        <table className="w-full text-sm text-center border-collapse min-w-[1100px]">
+        <table className="w-max text-sm text-center border-collapse border border-gray-300">
           <thead className="bg-gray-50 text-gray-600 text-xs">
             <tr>
-              <th className="p-2 text-left sticky left-0 bg-gray-50 z-10">姓名</th>
+              <th className="px-2 py-2 text-left sticky left-0 bg-gray-50 z-10 border border-gray-300 whitespace-nowrap w-px">姓名</th>
               {STAT_COLS.map(c => <th key={c} className="p-2 whitespace-nowrap font-black">{c}</th>)}
             </tr>
           </thead>
-          <tbody className="divide-y">
+          <tbody>
             {statsData.rows.map(r => (
               <tr key={r.emp.id} className="hover:bg-purple-50/40">
-                <td className="p-2 text-left font-black text-gray-800 sticky left-0 bg-white whitespace-nowrap">{r.emp.name}</td>
-                {STAT_COLS.map(c => <td key={c} className={`p-2 font-mono ${r.days[c] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.days[c] ? fmtN(r.days[c]) : '-'}</td>)}
+                <td className="px-2 py-2 text-left font-black text-gray-800 sticky left-0 bg-white whitespace-nowrap border border-gray-300 w-px">{r.emp.name}</td>
+                {STAT_COLS.map(c => <td key={c} className={`px-3 py-2 border border-gray-300 font-mono ${r.days[c] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.days[c] ? fmtN(r.days[c]) : '-'}</td>)}
               </tr>
             ))}
-            {statsData.rows.length === 0 && <tr><td colSpan={STAT_COLS.length + 1} className="p-8 text-center text-gray-300 italic font-bold">這個月沒有具 KPI 的班別資料</td></tr>}
+            {statsData.rows.length === 0 && <tr><td colSpan={STAT_COLS.length + 1} className="p-8 text-center text-gray-300 italic font-bold border border-gray-300">這個月沒有具 KPI 的班別資料</td></tr>}
           </tbody>
           <tfoot className="bg-purple-50 font-black text-purple-800">
-            <tr><td className="p-2 text-left sticky left-0 bg-purple-50">合計</td>{STAT_COLS.map(c => <td key={c} className="p-2 font-mono">{statsData.sumDays[c] ? fmtN(statsData.sumDays[c]) : '-'}</td>)}</tr>
+            <tr><td className="px-2 py-2 text-left sticky left-0 bg-purple-50 border border-gray-300 whitespace-nowrap w-px">合計</td>{STAT_COLS.map(c => <td key={c} className="px-3 py-2 border border-gray-300 font-mono">{statsData.sumDays[c] ? fmtN(statsData.sumDays[c]) : '-'}</td>)}</tr>
           </tfoot>
         </table>
       </div>
       <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
         <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">② 每人 KPI（天數 × 每日 KPI 加總）</div>
-        <table className="w-full text-sm text-center border-collapse min-w-[520px]">
+        <table className="w-max text-sm text-center border-collapse border border-gray-300">
           <thead className="bg-gray-50 text-gray-600 text-xs">
             <tr>
-              <th className="p-2 text-left">姓名</th>
-              {KPI_FIELDS.map(fd => <th key={fd.key} className="p-2 font-black">{fd.label}</th>)}
+              <th className="px-2 py-2 text-left border border-gray-300 whitespace-nowrap w-px">姓名</th>
+              {KPI_FIELDS.map(fd => <th key={fd.key} className="px-4 py-2 font-black border border-gray-300 whitespace-nowrap">{fd.label}</th>)}
             </tr>
           </thead>
-          <tbody className="divide-y">
+          <tbody>
             {statsData.rows.map(r => (
               <tr key={r.emp.id} className="hover:bg-purple-50/40">
-                <td className="p-2 text-left font-black text-gray-800 whitespace-nowrap">{r.emp.name}</td>
-                {KPI_FIELDS.map(fd => <td key={fd.key} className={`p-2 font-mono ${r.kpi[fd.key] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.kpi[fd.key] ? fmtN(r.kpi[fd.key]) : '-'}</td>)}
+                <td className="px-2 py-2 text-left font-black text-gray-800 whitespace-nowrap border border-gray-300 w-px">{r.emp.name}</td>
+                {KPI_FIELDS.map(fd => <td key={fd.key} className={`px-4 py-2 border border-gray-300 font-mono ${r.kpi[fd.key] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.kpi[fd.key] ? fmtN(r.kpi[fd.key]) : '-'}</td>)}
               </tr>
             ))}
           </tbody>
           <tfoot className="bg-purple-50 font-black text-purple-800">
-            <tr><td className="p-2 text-left">合計</td>{KPI_FIELDS.map(fd => <td key={fd.key} className="p-2 font-mono">{statsData.sumKpi[fd.key] ? fmtN(statsData.sumKpi[fd.key]) : '-'}</td>)}</tr>
+            <tr><td className="px-2 py-2 text-left border border-gray-300 whitespace-nowrap w-px">合計</td>{KPI_FIELDS.map(fd => <td key={fd.key} className="px-4 py-2 border border-gray-300 font-mono">{statsData.sumKpi[fd.key] ? fmtN(statsData.sumKpi[fd.key]) : '-'}</td>)}</tr>
           </tfoot>
         </table>
       </div>
@@ -4136,7 +4166,7 @@ const App = () => {
     if (!(isLoggedIn && currentUser?.role === '0')) return;
     setKpiItems(items);
     try { await setDoc(kpiDocRef, { items, updatedAt: new Date().toISOString(), by: currentUser?.name || '' }); }
-    catch (err) { console.error('儲存 KPI 表失敗:', err); alert('KPI 表儲存失敗，可能是網路問題，請重新操作一次。'); }
+    catch (err) { console.error('儲存 KPI 表失敗:', err); alert(`KPI 表儲存失敗（${err?.code || err?.message || '未知錯誤'}），請重新操作一次；若持續發生請截圖給我。`); }
   };
 
   // ---- 班別代碼下載紀錄（管理員）：記錄「何時下載了哪個區間」，用來提醒已核可的換班是否還沒下載 ----
