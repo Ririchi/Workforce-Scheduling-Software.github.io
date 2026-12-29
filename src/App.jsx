@@ -736,6 +736,13 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
     if (kpiItems.some(k => normKpiName(k.name) === normKpiName(name))) { alert(`已經有「${name}」這個 KPI 項目了。`); return; }
     updateKpiItems([...kpiItems, { id: `k-${Date.now()}`, name, err: '', prob: '', edu: '', consult: '' }]);
   };
+  const addKpiForShift = (shiftName) => {
+    const nm = (shiftName || '').trim();
+    if (!nm) { alert('請先幫這個班別填上名稱。'); return; }
+    if (kpiItems.some(k => kpiMatchesRow(k.name, nm))) { alert(`「${nm}」已經有 KPI 項目了。`); return; }
+    const kname = rowNameTokens(nm)[0] || nm; // 班別名稱若寫成 A/B，KPI 以第一個名稱建立
+    updateKpiItems([...kpiItems, { id: `k-${Date.now()}`, name: kname, err: '', prob: '', edu: '', consult: '' }]);
+  };
   const allRowNames = useMemo(() => shiftTimeTable.flatMap(sec => sec.rows.map(r => r.name)), [shiftTimeTable]);
   const orphanKpi = useMemo(() => kpiItems.filter(k => !allRowNames.some(n => kpiMatchesRow(k.name, n))), [kpiItems, allRowNames]);
 
@@ -908,7 +915,9 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpi
                             <td colSpan={isAdmin ? 7 : 6} className="px-4 py-2 text-left">
                               <div className="text-[11px] font-black text-teal-700 mb-0.5">每日 KPI（依上班天數換算）</div>
                               {rowKpi.length === 0
-                                ? <div className="text-xs text-gray-400 font-bold">此班別沒有對應的 KPI{isAdmin ? '（可到頁面最下方「其他 KPI 項目」新增，名稱需與班別名稱相同）' : ''}</div>
+                                ? <div className="flex items-center gap-3 py-1 text-xs text-gray-400 font-bold">此班別目前沒有 KPI
+                                    {isAdmin && <button onClick={(e) => { e.stopPropagation(); addKpiForShift(row.name); }} className="bg-teal-600 text-white px-3 py-1 rounded-lg text-xs font-black shadow hover:bg-teal-700 flex items-center gap-1"><Plus size={13}/> 新增「{row.name}」的 KPI</button>}
+                                  </div>
                                 : rowKpi.map(k => <KpiItemEditor key={k.id} item={k} isAdmin={isAdmin} onChange={changeKpi} onDelete={deleteKpi} showName={rowKpi.length > 1 || normKpiName(k.name) !== normKpiName(row.name)} />)}
                             </td>
                           </tr>
@@ -2579,6 +2588,10 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
     link.click();
   };
 
+  // 班別統計：滑鼠移到哪一格，就把該列、該欄標成淺藍色方便對照
+  const [hov1, setHov1] = useState({ r: -1, c: -1 });
+  const [hov2, setHov2] = useState({ r: -1, c: -1 });
+  const hlBg = (h, ri, ci, base) => (h.r === ri && ri >= 0) || (h.c === ci && ci >= 0) ? ((h.r === ri && h.c === ci) ? 'bg-blue-200' : 'bg-blue-100') : base;
   const statsBody = isStatsMode && statsData ? (
     <div className="flex-grow overflow-auto p-3 space-y-4">
       <div className="text-[11px] font-bold text-gray-500">
@@ -2587,46 +2600,46 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
       </div>
       <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
         <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">① 各班別天數</div>
-        <table className="w-max text-sm text-center border-collapse border border-gray-300">
-          <thead className="bg-gray-50 text-gray-600 text-xs">
+        <table className="w-max text-sm text-center border-collapse border border-gray-300" onMouseLeave={() => setHov1({ r: -1, c: -1 })}>
+          <thead className="text-gray-600 text-xs">
             <tr>
               <th className="px-2 py-2 text-left sticky left-0 bg-gray-50 z-10 border border-gray-300 whitespace-nowrap w-px">姓名</th>
-              {STAT_COLS.map(c => <th key={c} className="p-2 whitespace-nowrap font-black">{c}</th>)}
+              {STAT_COLS.map((c, ci) => <th key={c} className={`px-3 py-2 whitespace-nowrap font-black border border-gray-300 min-w-[56px] ${hlBg(hov1, -1, ci, 'bg-gray-50')}`}>{c}</th>)}
             </tr>
           </thead>
           <tbody>
-            {statsData.rows.map(r => (
-              <tr key={r.emp.id} className="hover:bg-purple-50/40">
-                <td className="px-2 py-2 text-left font-black text-gray-800 sticky left-0 bg-white whitespace-nowrap border border-gray-300 w-px">{r.emp.name}</td>
-                {STAT_COLS.map(c => <td key={c} className={`px-3 py-2 border border-gray-300 font-mono ${r.days[c] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.days[c] ? fmtN(r.days[c]) : '-'}</td>)}
+            {statsData.rows.map((r, ri) => (
+              <tr key={r.emp.id}>
+                <td onMouseEnter={() => setHov1({ r: ri, c: -1 })} className={`px-2 py-2 text-left font-black text-gray-800 sticky left-0 whitespace-nowrap border border-gray-300 w-px ${hlBg(hov1, ri, -1, 'bg-white')}`}>{r.emp.name}</td>
+                {STAT_COLS.map((c, ci) => <td key={c} onMouseEnter={() => setHov1({ r: ri, c: ci })} className={`px-3 py-2 border border-gray-300 font-mono ${hlBg(hov1, ri, ci, '')} ${r.days[c] ? 'text-gray-900 font-bold' : 'text-gray-300'}`}>{r.days[c] ? fmtN(r.days[c]) : '-'}</td>)}
               </tr>
             ))}
             {statsData.rows.length === 0 && <tr><td colSpan={STAT_COLS.length + 1} className="p-8 text-center text-gray-300 italic font-bold border border-gray-300">這個月沒有具 KPI 的班別資料</td></tr>}
           </tbody>
           <tfoot className="bg-purple-50 font-black text-purple-800">
-            <tr><td className="px-2 py-2 text-left sticky left-0 bg-purple-50 border border-gray-300 whitespace-nowrap w-px">合計</td>{STAT_COLS.map(c => <td key={c} className="px-3 py-2 border border-gray-300 font-mono">{statsData.sumDays[c] ? fmtN(statsData.sumDays[c]) : '-'}</td>)}</tr>
+            <tr><td className="px-2 py-2 text-left sticky left-0 bg-purple-50 border border-gray-300 whitespace-nowrap w-px">合計</td>{STAT_COLS.map((c, ci) => <td key={c} className={`px-3 py-2 border border-gray-300 font-mono ${hov1.c === ci ? 'bg-blue-100' : ''}`}>{statsData.sumDays[c] ? fmtN(statsData.sumDays[c]) : '-'}</td>)}</tr>
           </tfoot>
         </table>
       </div>
       <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
         <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">② 每人 KPI（天數 × 每日 KPI 加總）</div>
-        <table className="w-max text-sm text-center border-collapse border border-gray-300">
-          <thead className="bg-gray-50 text-gray-600 text-xs">
+        <table className="w-max text-sm text-center border-collapse border border-gray-300" onMouseLeave={() => setHov2({ r: -1, c: -1 })}>
+          <thead className="text-gray-600 text-xs">
             <tr>
-              <th className="px-2 py-2 text-left border border-gray-300 whitespace-nowrap w-px">姓名</th>
-              {KPI_FIELDS.map(fd => <th key={fd.key} className="px-4 py-2 font-black border border-gray-300 whitespace-nowrap">{fd.label}</th>)}
+              <th className="px-2 py-2 text-left bg-gray-50 border border-gray-300 whitespace-nowrap w-px">姓名</th>
+              {KPI_FIELDS.map((fd, ci) => <th key={fd.key} className={`px-4 py-2 font-black border border-gray-300 whitespace-nowrap ${hlBg(hov2, -1, ci, 'bg-gray-50')}`}>{fd.label}</th>)}
             </tr>
           </thead>
           <tbody>
-            {statsData.rows.map(r => (
-              <tr key={r.emp.id} className="hover:bg-purple-50/40">
-                <td className="px-2 py-2 text-left font-black text-gray-800 whitespace-nowrap border border-gray-300 w-px">{r.emp.name}</td>
-                {KPI_FIELDS.map(fd => <td key={fd.key} className={`px-4 py-2 border border-gray-300 font-mono ${r.kpi[fd.key] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.kpi[fd.key] ? fmtN(r.kpi[fd.key]) : '-'}</td>)}
+            {statsData.rows.map((r, ri) => (
+              <tr key={r.emp.id}>
+                <td onMouseEnter={() => setHov2({ r: ri, c: -1 })} className={`px-2 py-2 text-left font-black text-gray-800 whitespace-nowrap border border-gray-300 w-px ${hlBg(hov2, ri, -1, 'bg-white')}`}>{r.emp.name}</td>
+                {KPI_FIELDS.map((fd, ci) => <td key={fd.key} onMouseEnter={() => setHov2({ r: ri, c: ci })} className={`px-4 py-2 border border-gray-300 font-mono ${hlBg(hov2, ri, ci, '')} ${r.kpi[fd.key] ? 'text-gray-900 font-bold' : 'text-gray-300'}`}>{r.kpi[fd.key] ? fmtN(r.kpi[fd.key]) : '-'}</td>)}
               </tr>
             ))}
           </tbody>
           <tfoot className="bg-purple-50 font-black text-purple-800">
-            <tr><td className="px-2 py-2 text-left border border-gray-300 whitespace-nowrap w-px">合計</td>{KPI_FIELDS.map(fd => <td key={fd.key} className="px-4 py-2 border border-gray-300 font-mono">{statsData.sumKpi[fd.key] ? fmtN(statsData.sumKpi[fd.key]) : '-'}</td>)}</tr>
+            <tr><td className="px-2 py-2 text-left border border-gray-300 whitespace-nowrap w-px">合計</td>{KPI_FIELDS.map((fd, ci) => <td key={fd.key} className={`px-4 py-2 border border-gray-300 font-mono ${hov2.c === ci ? 'bg-blue-100' : ''}`}>{statsData.sumKpi[fd.key] ? fmtN(statsData.sumKpi[fd.key]) : '-'}</td>)}</tr>
           </tfoot>
         </table>
       </div>
