@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
-import { initAuthPersistence, loginEmployee, logoutEmployee, fromAuthEmail } from './authBridge.js';
-import AuthMigrationPanel from './AuthMigrationPanel.jsx';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, getDoc, getDocs, onSnapshot, collection, query, updateDoc, deleteDoc, runTransaction, deleteField } from 'firebase/firestore';
 import {
   Home, UserCog, CalendarRange, ArrowLeftRight, Clock, LayoutGrid, Download, Upload, LogIn, LogOut,
@@ -26,17 +24,17 @@ const PALETTE = [
 ];
 
 const INITIAL_EMPLOYEES = [
-  { id: "Y04409", name: "謝承穎", role: "0", labor: "N" },
+  { id: "Y04409", name: "謝承穎", role: "0", labor: "N", password: "" },
   { id: "SEP1", isSeparator: true },
-  { id: "Y06100", name: "陳麗珺", role: "0", labor: "N" },
-  { id: "Y00243", name: "黃永成", role: "1", labor: "N" },
+  { id: "Y06100", name: "陳麗珺", role: "0", labor: "N", password: "123" },
+  { id: "Y00243", name: "黃永成", role: "1", labor: "N", password: "" },
   { id: "SEP2", isSeparator: true },
-  { id: "Y00326", name: "沈倩如", role: "1", labor: "Y" },
-  { id: "Y08215", name: "王玟璇", role: "1", labor: "Y" },
+  { id: "Y00326", name: "沈倩如", role: "1", labor: "Y", password: "" },
+  { id: "Y08215", name: "王玟璇", role: "1", labor: "Y", password: "" },
   { id: "SEP_NC", isSeparator: true },
-  { id: "E1", name: "夜診18", role: "2", labor: "N", isNightClinic: true },
-  { id: "E2", name: "夜診18.5", role: "2", labor: "N", isNightClinic: true },
-  { id: "E3", name: "夜診支援", role: "2", labor: "N", isNightClinic: true }
+  { id: "E1", name: "夜診18", role: "2", labor: "N", password: "", isNightClinic: true },
+  { id: "E2", name: "夜診18.5", role: "2", labor: "N", password: "", isNightClinic: true },
+  { id: "E3", name: "夜診支援", role: "2", labor: "N", password: "", isNightClinic: true }
 ];
 
 const INITIAL_SHIFTS = [
@@ -235,6 +233,67 @@ const getIsNightClinic = (emp) => {
 };
 
 // --- 通用小組件 ---
+
+// =====================================================================================
+// KPI 表（每日 KPI 數量，依上班天數換算）／班別統計共用的小工具
+// =====================================================================================
+const KPI_FIELDS = [
+  { key: 'err', label: '調劑錯誤' },
+  { key: 'prob', label: '問處/主動建議' },
+  { key: 'edu', label: '衛教' },
+  { key: 'consult', label: '諮詢' },
+];
+const DEFAULT_KPI_ITEMS = [
+  { id: 'k-clin-sub', name: '臨床藥師代班', err: '', prob: 2, edu: '', consult: 0.6 },
+  { id: 'k-u81', name: 'U81', err: 0.16, prob: 4, edu: '', consult: 2 },
+  { id: 'k-u82', name: 'U82', err: 0.16, prob: 4, edu: '', consult: 2 },
+  { id: 'k-u83', name: 'U83', err: 0.4, prob: 2, edu: 2, consult: 0.6 },
+  { id: 'k-u84', name: 'U84', err: 0.4, prob: 1, edu: 2, consult: 0.3 },
+  { id: 'k-u85', name: 'U85', err: 0.4, prob: 2, edu: 2, consult: 0.6 },
+  { id: 'k-u86', name: 'U86', err: 0.2, prob: 2, edu: 2, consult: 0.6 },
+  { id: 'k-u852', name: 'U85-2', err: 0.4, prob: 0.4, edu: 0, consult: 0.6 },
+  { id: 'k-u91', name: 'U91', err: 0.2, prob: '', edu: '', consult: '' },
+  { id: 'k-u92', name: 'U92', err: 0.4, prob: 0.4, edu: '', consult: '' },
+  { id: 'k-v8', name: 'V8', err: '', prob: 3, edu: '', consult: '' },
+  { id: 'k-f1', name: '發1', err: 2, prob: '', edu: '', consult: '' },
+  { id: 'k-f2', name: '發2', err: 2, prob: '', edu: '', consult: '' },
+  { id: 'k-ck1', name: 'CK1', err: 2, prob: '', edu: '', consult: '' },
+  { id: 'k-ck2', name: 'CK2', err: 2, prob: '', edu: '', consult: '' },
+  { id: 'k-di', name: 'DI', err: '', prob: '', edu: '', consult: 5 },
+  { id: 'k-night', name: '大夜', err: '', prob: '', edu: 3, consult: '' },
+  { id: 'k-u', name: 'U', err: '', prob: '', edu: 2, consult: '' },
+  { id: 'k-b75', name: 'B7.5', err: 1, prob: '', edu: '', consult: '' },
+];
+const normKpiName = (n) => String(n || '').trim().replace(/班$/, '');
+// 「各班別上班時段」的班別名稱可寫成 A/B，逐一拆開去比對 KPI 名稱
+const rowNameTokens = (name) => String(name || '').split(/[\/、,，]/).map(normKpiName).filter(Boolean);
+const kpiMatchesRow = (kpiName, rowName) => rowNameTokens(rowName).includes(normKpiName(kpiName));
+const kpiNum = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+
+// 班別統計：欄位順序（臨床藥師代班 → …）
+const STAT_COLS = ['臨床藥師代班', 'U81', 'U82', 'U83', 'U84', 'U85', 'U86', 'U85-2', 'U91', 'U92', 'V8', 'CK/發藥', 'DI', '大夜', 'U', 'B7.5'];
+const CK_NAMES = ['發1', '發2', 'CK1', 'CK2'];
+const CLINICAL_U81_ID = 'Y03129'; // 只有他上 U81 不算代班
+const CLINICAL_U82_ID = 'Y05306'; // 只有他上 U82 不算代班
+// 依班表代碼分類（忽略 #、(國)、/數字 等後綴）；不在統計範圍的回傳 null
+const classifyStatShift = (rawStr, emp) => {
+  const base = String(rawStr || '').split('/')[0].replace(/\(國\)|（國）|#/g, '').trim();
+  if (!base || ['-', '例', '休'].includes(base)) return null;
+  if (base === 'U81') return String(emp.id) === CLINICAL_U81_ID ? 'U81' : '臨床藥師代班';
+  if (base === 'U82') return String(emp.id) === CLINICAL_U82_ID ? 'U82' : '臨床藥師代班';
+  if (/^S?P$/.test(base)) return '大夜';
+  if (CK_NAMES.includes(base)) return 'CK/發藥';
+  if (STAT_COLS.includes(base)) return base;
+  return null;
+};
+
+// 換班涉及的日期（單日或整段）
+const getSwapDates = (req) => {
+  if (req.isBundle && Array.isArray(req.daysToSwap)) return req.daysToSwap.map(d => String(d)).filter(d => d.includes('-'));
+  return req.date ? [req.date] : [];
+};
+const localDateStr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
 const NavButton = ({ id, label, icon: Icon, colorClass, active, onClick, hasDot }) => (
   <button
     onClick={() => onClick(id)}
@@ -396,7 +455,7 @@ const SwapRequestModal = ({ isOpen, onClose, onConfirm, data, setIsModalOpen, ha
   );
 };
 
-const Header = ({ currentMonth, setCurrentMonth, currentPage, handlePageChange, isLoggedIn, currentUser, handleLogout, exportScheduleCSV, swapRequests, isDirty, setEditSched }) => {
+const Header = ({ currentMonth, setCurrentMonth, currentPage, handlePageChange, isLoggedIn, currentUser, handleLogout, exportScheduleCSV, swapRequests, isDirty, setEditSched, reportDot }) => {
   const isAdmin = currentUser?.role === '0';
   const hasPending = useMemo(() => {
       if (!isLoggedIn || !currentUser) return false;
@@ -460,7 +519,7 @@ const Header = ({ currentMonth, setCurrentMonth, currentPage, handlePageChange, 
           {isLoggedIn && isAdmin && (
             <>
               <NavButton id="schedule" label="排班" icon={LayoutGrid} colorClass="bg-purple-200" active={currentPage==='schedule'} onClick={handlePageChange} />
-              <NavButton id="report" label="管理報表" icon={BarChart3} colorClass="bg-emerald-200" active={currentPage==='report'} onClick={handlePageChange} />
+              <NavButton id="report" label="管理報表" icon={BarChart3} colorClass="bg-emerald-200" active={currentPage==='report'} onClick={handlePageChange} hasDot={!!reportDot} />
             </>
           )}
           <div className="ml-2 pl-2 border-l border-gray-300 flex items-center gap-1">
@@ -614,7 +673,46 @@ const ScheduleTableView = ({ currentMonth, employees, schedule, cellColors, days
 };
 
 // 💡 各班別上班時段：不需登入即可檢視，管理員可編輯（新增/修改/刪除班別、區塊）
-const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) => {
+
+// KPI 欄位編輯：輸入完離開欄位才儲存（避免每打一個字就寫入雲端）
+const KpiItemEditor = ({ item, isAdmin, onChange, onDelete, showName }) => (
+  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 py-1">
+    {showName && <span className="font-black text-teal-700 text-sm w-24 flex-none">{item.name}</span>}
+    {KPI_FIELDS.map(fd => (
+      <label key={fd.key} className="flex items-center gap-1 text-xs font-bold text-gray-500">
+        {fd.label}
+        {isAdmin ? (
+          <input
+            key={`${item.id}-${fd.key}-${item[fd.key]}`}
+            type="number" step="any" defaultValue={item[fd.key] === '' || item[fd.key] === undefined ? '' : item[fd.key]}
+            onClick={e => e.stopPropagation()}
+            onBlur={e => { const v = e.target.value.trim(); const nv = v === '' ? '' : parseFloat(v); if (nv !== item[fd.key]) onChange({ ...item, [fd.key]: nv }); }}
+            className="w-16 border rounded-lg px-1.5 py-0.5 text-center font-mono text-sm text-gray-800 focus:border-teal-400 outline-none"
+          />
+        ) : (
+          <span className="font-mono text-sm text-gray-800 w-10 text-center">{item[fd.key] === '' || item[fd.key] === undefined ? '-' : item[fd.key]}</span>
+        )}
+      </label>
+    ))}
+    {isAdmin && onDelete && <button onClick={(e) => { e.stopPropagation(); onDelete(item.id); }} title="刪除此 KPI 項目" className="text-red-300 hover:text-red-500"><Trash2 size={14} /></button>}
+  </div>
+);
+
+const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin, kpiItems = [], updateKpiItems }) => {
+  // 點選某個班別會展開它的每日 KPI
+  const [expandedRows, setExpandedRows] = useState(new Set());
+  const toggleRowKpi = (rowId) => setExpandedRows(prev => { const n = new Set(prev); if (n.has(rowId)) n.delete(rowId); else n.add(rowId); return n; });
+  const changeKpi = (item) => updateKpiItems && updateKpiItems(kpiItems.map(k => k.id === item.id ? item : k));
+  const deleteKpi = (id) => { const it = kpiItems.find(k => k.id === id); if (updateKpiItems && window.confirm(`確定刪除 KPI 項目「${it?.name}」？`)) updateKpiItems(kpiItems.filter(k => k.id !== id)); };
+  const addKpi = () => {
+    const name = (window.prompt('新增 KPI 項目名稱（需與班別名稱相同才會對應到該班別，例如：U87）') || '').trim();
+    if (!name) return;
+    if (kpiItems.some(k => normKpiName(k.name) === normKpiName(name))) { alert(`已經有「${name}」這個 KPI 項目了。`); return; }
+    updateKpiItems([...kpiItems, { id: `k-${Date.now()}`, name, err: '', prob: '', edu: '', consult: '' }]);
+  };
+  const allRowNames = useMemo(() => shiftTimeTable.flatMap(sec => sec.rows.map(r => r.name)), [shiftTimeTable]);
+  const orphanKpi = useMemo(() => kpiItems.filter(k => !allRowNames.some(n => kpiMatchesRow(k.name, n))), [kpiItems, allRowNames]);
+
   const [deleteRowTarget, setDeleteRowTarget] = useState(null); // { sectionId, rowId }
   const [deleteSectionTarget, setDeleteSectionTarget] = useState(null); // sectionId
   // 💡 預設全部收合，只有被點開的區塊才會展開顯示班別內容
@@ -727,13 +825,18 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) =
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-50">
-                      {section.rows.map(row => (
-                        <tr key={row.id} className="hover:bg-teal-50/30 transition-colors">
+                      {section.rows.map(row => {
+                        const rowKpi = kpiItems.filter(k => kpiMatchesRow(k.name, row.name));
+                        const kpiOpen = expandedRows.has(row.id);
+                        return (
+                        <React.Fragment key={row.id}>
+                        <tr onClick={() => toggleRowKpi(row.id)} title="點選展開／收合此班別的每日 KPI" className={`hover:bg-teal-50/30 transition-colors cursor-pointer ${kpiOpen ? 'bg-teal-50/40' : ''}`}>
                           {['name', 'start', 'rest', 'end', 'hours'].map(field => (
                             <td key={field} className={`p-3 ${field === 'name' ? 'text-left font-black text-gray-700' : 'font-mono text-gray-600'}`}>
                               {isAdmin ? (
                                 <input
                                   type="text"
+                                  onClick={e => e.stopPropagation()}
                                   value={row[field]}
                                   onChange={e => handleCellChange(section.id, row.id, field, e.target.value)}
                                   className={`w-full bg-transparent outline-none rounded px-1 focus:bg-teal-50 ${field === 'name' ? 'text-left font-black' : 'text-center font-mono'}`}
@@ -741,7 +844,7 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) =
                               ) : field === 'name' ? (
                                 row.link ? (
                                   <a
-                                    href={row.link} target="_blank" rel="noopener noreferrer"
+                                    href={row.link} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}
                                     className="text-blue-600 font-black underline decoration-dotted hover:text-blue-800 inline-flex items-center gap-1"
                                     title="點選查看工作檢核表"
                                   >
@@ -754,7 +857,7 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) =
                             </td>
                           ))}
                           {isAdmin && (
-                            <td className="p-3">
+                            <td className="p-3" onClick={e => e.stopPropagation()}>
                               <div className="flex items-center justify-center gap-2">
                                 <button
                                   onClick={() => handleEditLink(section.id, row.id, row.link, row.name)}
@@ -768,7 +871,19 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) =
                             </td>
                           )}
                         </tr>
-                      ))}
+                        {kpiOpen && (
+                          <tr className="bg-teal-50/60">
+                            <td colSpan={isAdmin ? 6 : 5} className="px-4 py-2 text-left">
+                              <div className="text-[11px] font-black text-teal-700 mb-0.5">每日 KPI（依上班天數換算）</div>
+                              {rowKpi.length === 0
+                                ? <div className="text-xs text-gray-400 font-bold">此班別沒有對應的 KPI{isAdmin ? '（可到頁面最下方「其他 KPI 項目」新增，名稱需與班別名稱相同）' : ''}</div>
+                                : rowKpi.map(k => <KpiItemEditor key={k.id} item={k} isAdmin={isAdmin} onChange={changeKpi} onDelete={deleteKpi} showName={rowKpi.length > 1 || normKpiName(k.name) !== normKpiName(row.name)} />)}
+                            </td>
+                          </tr>
+                        )}
+                        </React.Fragment>
+                        );
+                      })}
                       {section.rows.length === 0 && (
                         <tr><td colSpan={isAdmin ? 6 : 5} className="p-6 text-center text-gray-300 italic font-bold">尚無資料</td></tr>
                       )}
@@ -789,6 +904,20 @@ const ShiftTimeTableView = ({ shiftTimeTable, updateShiftTimeTable, isAdmin }) =
 
         {shiftTimeTable.length === 0 && (
           <div className="bg-white p-10 rounded-2xl border border-dashed text-center text-gray-300 italic font-bold">尚無班別時段資料</div>
+        )}
+
+        {/* KPI：沒有對應到任何班別時段的項目（例如臨床藥師代班），獨立顯示在最下面 */}
+        {(orphanKpi.length > 0 || isAdmin) && (
+          <div className="bg-white rounded-3xl shadow-sm border overflow-hidden">
+            <div className="flex justify-between items-center px-5 py-4 border-b">
+              <h3 className="text-sm font-black text-teal-700">其他 KPI 項目 <span className="text-[10px] text-gray-300 font-bold">（沒有對應班別時段，每日 KPI 數量）</span></h3>
+              {isAdmin && <button onClick={addKpi} className="bg-teal-600 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow hover:bg-teal-700 flex items-center gap-1"><Plus size={14}/> 新增 KPI 項目</button>}
+            </div>
+            <div className="px-5 py-2 divide-y">
+              {orphanKpi.length === 0 && <div className="py-4 text-center text-gray-300 italic font-bold text-xs">所有 KPI 項目都已對應到班別</div>}
+              {orphanKpi.map(k => <KpiItemEditor key={k.id} item={k} isAdmin={isAdmin} onChange={changeKpi} onDelete={deleteKpi} showName />)}
+            </div>
+          </div>
         )}
       </div>
 
@@ -1738,8 +1867,8 @@ const RecordsView = ({ currentUser, swapRequests, onAction, onApprove, setReject
   );
 };
 
-const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, onExportFullBackup, onImportFullBackup, currentUser, mainDocRef }) => {
-  const [formData, setFormData] = useState({ id: '', name: '', role: '1', labor: 'N', campus: '斗六' });
+const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, onExportFullBackup, onImportFullBackup }) => {
+  const [formData, setFormData] = useState({ id: '', name: '', role: '1', labor: 'N', campus: '斗六', password: '' });
   const [editingId, setEditingId] = useState(null);
   const [draggedIdx, setDraggedIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -1775,10 +1904,9 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
   };
 
   const handleExport = () => {
-    // 名冊匯出不含密碼（密碼改由 Firebase Authentication 保管）
-    let csv = "\ufeff員編,姓名,角色(0:管理1:藥師2:書記3:藥庫),適用勞基法(Y/N),院區\n";
+    let csv = "\ufeff員編,姓名,角色(0:管理1:藥師2:書記3:藥庫),適用勞基法(Y/N),密碼,院區\n";
     employees.filter(e => !e.isSeparator).forEach(emp => {
-      csv += `${emp.id},${emp.name},${emp.role},${emp.labor},${getCampus(emp)}\n`;
+      csv += `${emp.id},${emp.name},${emp.role},${emp.labor},${emp.password || ''},${getCampus(emp)}\n`;
     });
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const link = document.createElement("a");
@@ -1794,11 +1922,8 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
     reader.onload = (ev) => {
       const rows = ev.target.result.split(/\r?\n/).map(r => r.trim()).filter(Boolean).slice(1);
       const parsedRows = rows.map(r => {
-        // 相容新舊格式：舊版 6 欄（第 5 欄是密碼，忽略），新版 5 欄
-        const cols = r.split(',');
-        const [id, name, role, labor] = cols;
-        const campus = cols.length >= 6 ? cols[5] : cols[4];
-        return { id, name, role, labor, campus: (campus || '').trim() === '虎尾' ? '虎尾' : '斗六' };
+        const [id, name, role, labor, pwd, campus] = r.split(',');
+        return { id, name, role, labor, pwd, campus: (campus || '').trim() === '虎尾' ? '虎尾' : '斗六' };
       }).filter(r => r.id && r.name);
 
       // 💡 修正：以 Firestore 最新清單為基礎新增，避免匯入時把別人剛新增/編輯的人員蓋掉
@@ -1806,10 +1931,10 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
         let addedCount = 0;
         const existingIds = new Set(latest.map(emp => emp.id));
         const nextEmployees = [...latest];
-        parsedRows.forEach(({ id, name, role, labor, campus }) => {
+        parsedRows.forEach(({ id, name, role, labor, pwd, campus }) => {
           if (!existingIds.has(id)) {
             const isNC = (id === "E1" || id === "E2" || id === "E3" || name.includes("夜診"));
-            nextEmployees.push({ id, name, role: role || '1', labor: labor || 'N', campus: campus || '斗六', isNightClinic: isNC });
+            nextEmployees.push({ id, name, role: role || '1', labor: labor || 'N', campus: campus || '斗六', password: pwd || "", isNightClinic: isNC });
             existingIds.add(id);
             addedCount++;
           }
@@ -1826,16 +1951,11 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
 
   return (
     <div className="p-4 max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 font-sans">
-      <div className="lg:col-span-12">
-        <AuthMigrationPanel app={app} db={db} mainDocRef={mainDocRef} employees={employees} currentUser={currentUser} />
-      </div>
       <div className="lg:col-span-4 bg-white p-5 rounded-3xl shadow border h-fit">
         <h2 className="text-lg font-black mb-4 flex items-center gap-2 text-gray-800"><UserCog size={20}/> 人員管理</h2>
         <form className="space-y-3" onSubmit={(e) => {
           e.preventDefault();
-          // 不寫入任何密碼欄位
-          // eslint-disable-next-line no-unused-vars
-          const { password: _pwd, ...submittedData } = formData;
+          const submittedData = { ...formData };
           const isEditing = !!editingId;
           // 💡 修正核心：新增/編輯人員一律以 Firestore 「當下最新」的清單為基礎操作
           // 不再使用本地(可能過時)的 employees 陣列直接覆寫，杜絕「剛新增的人被別人洗掉」的問題
@@ -1852,7 +1972,7 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
             return [...latest, submittedData];
           });
           setEditingId(null);
-          setFormData({id: '', name: '', role: '1', labor: 'N', campus: '斗六'});
+          setFormData({id: '', name: '', role: '1', labor: 'N', campus: '斗六', password: ''});
         }}>
           <div className="grid grid-cols-2 gap-2">
             <input className="border p-2 rounded-xl text-sm font-mono outline-none" placeholder="員編" value={formData.id} onChange={e => setFormData({...formData, id: e.target.value})} disabled={!!editingId} />
@@ -1878,6 +1998,7 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
               <option value="虎尾">虎尾院區（僅員工資料建置，不可登入）</option>
             </select>
           </div>
+          <input className="w-full border p-2 rounded-xl text-sm outline-none font-mono" placeholder="初始密碼/備註" value={formData.password} onChange={e => setFormData({...formData, password: e.target.value})} />
           <button className={`w-full py-2 rounded-xl text-white font-bold shadow transition-all ${editingId ? 'bg-orange-500' : 'bg-blue-600'}`}>{editingId ? '更新帳號' : '新增帳號'}</button>
           <hr className="my-2" />
           <div className="grid grid-cols-2 gap-2">
@@ -1933,9 +2054,9 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
                         <span className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-black ${getCampus(emp) === '虎尾' ? 'bg-rose-100 text-rose-600' : 'bg-emerald-100 text-emerald-600'}`}>
                           {getCampus(emp)}院區
                         </span>
-                        {typeof emp.password === 'string' && emp.password !== '' && (
-                          <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-red-100 text-red-600" title="這位同仁的密碼還存在名冊中，請按上方「開始轉換」或請同仁登入一次">
-                            尚未轉換帳號
+                        {emp.password === "" && (
+                          <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-600" title="下次登入時需先設定新密碼">
+                            尚未設定密碼
                           </span>
                         )}
                       </td>
@@ -1945,7 +2066,16 @@ const AccountManagementView = ({ employees, updateEmployees, setDeleteTarget, on
                     {!emp.isSeparator && (
                       <>
                         <button onClick={() => { setEditingId(emp.id); setFormData({ ...emp, campus: getCampus(emp) }); }} className="text-blue-500 text-xs font-black mr-3">編輯</button>
-                        {/* 忘記密碼：同仁聯絡門診組長 → 管理員在 Firebase 主控台刪除帳號（見上方面板） */}
+                        <button
+                          onClick={() => {
+                            if (!window.confirm(`確定要重設「${emp.name}」的密碼嗎？\n重設後該員工下次登入時，輸入的任何密碼都會被設為新密碼。`)) return;
+                            updateEmployees(latest => latest.map(e => e.id === emp.id ? { ...e, password: "" } : e));
+                          }}
+                          title="重設密碼（清空，下次登入自動設定新密碼）"
+                          className="text-amber-500 text-xs font-black mr-3 hover:text-amber-700 inline-flex items-center gap-1"
+                        >
+                          <ResetPasswordIcon size={12}/> 重設密碼
+                        </button>
                       </>
                     )}
                     <button onClick={() => setDeleteTarget(emp)} className="text-red-400 hover:text-red-600 transition-all"><Trash2 size={16}/></button>
@@ -2217,7 +2347,7 @@ const ShiftsManagementView = ({ shifts, updateShifts, holidays, updateHolidays, 
   );
   };
 
-const ManagementReportView = ({ currentMonth, employees, schedule, personDayRules, holidays, shifts, cellColors }) => {
+const ManagementReportView = ({ currentMonth, employees, schedule, personDayRules, holidays, shifts, cellColors, kpiItems = [], pendingCodeSwaps = [], onCodeDownload }) => {
   const [reportType, setReportType] = useState('personDays'); 
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
@@ -2359,7 +2489,123 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
     return list;
   }, [employees, reportType, isFourWeekMode, isNightFeeMode, hasSupportData]);
 
+  // ---------- 班別統計：每位藥師整個月具 KPI 的班別天數＋KPI 換算 ----------
+  const isStatsMode = reportType === 'shiftStats';
+  const statsData = useMemo(() => {
+    if (!isStatsMode) return null;
+    const [yy, mm] = currentMonth.split('-').map(Number);
+    const lastDay = new Date(yy, mm, 0).getDate();
+    const kpiByName = {};
+    kpiItems.forEach(k => { kpiByName[normKpiName(k.name)] = k; });
+    const kpiOfCol = (col) => {
+      if (col === 'CK/發藥') { for (const n of ['發1', 'CK1', '發2', 'CK2']) if (kpiByName[n]) return kpiByName[n]; return null; }
+      return kpiByName[normKpiName(col)] || null;
+    };
+    const colKpi = {};
+    STAT_COLS.forEach(c => { const k = kpiOfCol(c); colKpi[c] = k ? { err: kpiNum(k.err), prob: kpiNum(k.prob), edu: kpiNum(k.edu), consult: kpiNum(k.consult) } : { err: 0, prob: 0, edu: 0, consult: 0 }; });
+    const rows = employees
+      .filter(e => !e.isSeparator && e.role !== '2' && !getIsNightClinic(e))
+      .map(emp => {
+        const days = {};
+        STAT_COLS.forEach(c => { days[c] = 0; });
+        for (let d = 1; d <= lastDay; d++) {
+          const raw = schedule[currentMonth]?.[emp.name]?.[d];
+          if (raw === undefined || raw === null) continue;
+          const rawStr = raw.toString().trim();
+          if (!rawStr || ['-', '#', '例', '休'].includes(rawStr)) continue;
+          const col = classifyStatShift(rawStr, emp);
+          if (!col) continue;
+          // 人日數為 0.5 算半天、為 1 算一天、為 0 不算（沿用「人日數」的規則）
+          const rule = personDayRules.find(r => r.mode === 'exact' ? rawStr === r.pattern.trim() : rawStr.endsWith(r.pattern.trim()));
+          const w = rule ? parseFloat(rule.value) : 1;
+          if (!(w > 0)) continue;
+          days[col] += w;
+        }
+        const kpi = { err: 0, prob: 0, edu: 0, consult: 0 };
+        STAT_COLS.forEach(c => KPI_FIELDS.forEach(fd => { kpi[fd.key] += days[c] * colKpi[c][fd.key]; }));
+        const total = STAT_COLS.reduce((a, c) => a + days[c], 0);
+        return { emp, days, kpi, total };
+      })
+      .filter(r => r.total > 0);
+    const sumDays = {}; STAT_COLS.forEach(c => { sumDays[c] = rows.reduce((a, r) => a + r.days[c], 0); });
+    const sumKpi = {}; KPI_FIELDS.forEach(fd => { sumKpi[fd.key] = rows.reduce((a, r) => a + r.kpi[fd.key], 0); });
+    return { rows, sumDays, sumKpi };
+  }, [isStatsMode, currentMonth, employees, schedule, personDayRules, kpiItems]);
+  const fmtN = (n) => (n === 0 ? '' : (Math.round(n * 100) / 100).toString());
+
+  const exportStatsCSV = () => {
+    if (!statsData) return;
+    const head = ['員編', '姓名', ...STAT_COLS.map(c => `${c}(天)`), ...KPI_FIELDS.map(fd => `${fd.label}(KPI)`)];
+    let csv = `\ufeff${head.join(',')}\n`;
+    statsData.rows.forEach(r => {
+      csv += [r.emp.id, r.emp.name, ...STAT_COLS.map(c => r.days[c] || ''), ...KPI_FIELDS.map(fd => Math.round(r.kpi[fd.key] * 100) / 100)].join(',') + '\n';
+    });
+    csv += ['', '合計', ...STAT_COLS.map(c => statsData.sumDays[c] || ''), ...KPI_FIELDS.map(fd => Math.round(statsData.sumKpi[fd.key] * 100) / 100)].join(',') + '\n';
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `班別統計_${currentMonth}.csv`;
+    link.click();
+  };
+
+  const statsBody = isStatsMode && statsData ? (
+    <div className="flex-grow overflow-auto p-3 space-y-4">
+      <div className="text-[11px] font-bold text-gray-500">
+        {currentMonth} 整月，依班表最終結果（含換班）統計。人日數 0.5 算半天、0 不算；KPI＝班別天數 × 每日 KPI（可在「各班別上班時段」編輯）。
+        CK/發藥＝發1＋發2＋CK1＋CK2；大夜＝P、P#、P(國)、SP…；臨床藥師代班＝{CLINICAL_U81_ID} 以外的人上 U81，或 {CLINICAL_U82_ID} 以外的人上 U82。
+      </div>
+      <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
+        <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">① 各班別天數</div>
+        <table className="w-full text-sm text-center border-collapse min-w-[1100px]">
+          <thead className="bg-gray-50 text-gray-600 text-xs">
+            <tr>
+              <th className="p-2 text-left sticky left-0 bg-gray-50 z-10">姓名</th>
+              {STAT_COLS.map(c => <th key={c} className="p-2 whitespace-nowrap font-black">{c}</th>)}
+            </tr>
+          </thead>
+          <tbody className="divide-y">
+            {statsData.rows.map(r => (
+              <tr key={r.emp.id} className="hover:bg-purple-50/40">
+                <td className="p-2 text-left font-black text-gray-800 sticky left-0 bg-white whitespace-nowrap">{r.emp.name}</td>
+                {STAT_COLS.map(c => <td key={c} className={`p-2 font-mono ${r.days[c] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.days[c] ? fmtN(r.days[c]) : '-'}</td>)}
+              </tr>
+            ))}
+            {statsData.rows.length === 0 && <tr><td colSpan={STAT_COLS.length + 1} className="p-8 text-center text-gray-300 italic font-bold">這個月沒有具 KPI 的班別資料</td></tr>}
+          </tbody>
+          <tfoot className="bg-purple-50 font-black text-purple-800">
+            <tr><td className="p-2 text-left sticky left-0 bg-purple-50">合計</td>{STAT_COLS.map(c => <td key={c} className="p-2 font-mono">{statsData.sumDays[c] ? fmtN(statsData.sumDays[c]) : '-'}</td>)}</tr>
+          </tfoot>
+        </table>
+      </div>
+      <div className="bg-white rounded-2xl shadow-sm border overflow-auto">
+        <div className="px-4 py-2 font-black text-sm text-purple-700 border-b">② 每人 KPI（天數 × 每日 KPI 加總）</div>
+        <table className="w-full text-sm text-center border-collapse min-w-[520px]">
+          <thead className="bg-gray-50 text-gray-600 text-xs">
+            <tr>
+              <th className="p-2 text-left">姓名</th>
+              {KPI_FIELDS.map(fd => <th key={fd.key} className="p-2 font-black">{fd.label}</th>)}
+            </tr>
+          </thead>
+          <tbody className="divide-y">
+            {statsData.rows.map(r => (
+              <tr key={r.emp.id} className="hover:bg-purple-50/40">
+                <td className="p-2 text-left font-black text-gray-800 whitespace-nowrap">{r.emp.name}</td>
+                {KPI_FIELDS.map(fd => <td key={fd.key} className={`p-2 font-mono ${r.kpi[fd.key] ? 'text-gray-900 font-bold' : 'text-gray-200'}`}>{r.kpi[fd.key] ? fmtN(r.kpi[fd.key]) : '-'}</td>)}
+              </tr>
+            ))}
+          </tbody>
+          <tfoot className="bg-purple-50 font-black text-purple-800">
+            <tr><td className="p-2 text-left">合計</td>{KPI_FIELDS.map(fd => <td key={fd.key} className="p-2 font-mono">{statsData.sumKpi[fd.key] ? fmtN(statsData.sumKpi[fd.key]) : '-'}</td>)}</tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  ) : null;
+
   const handleExportCSV = (exportType = 'csv') => {
+    if (reportType === 'shiftStats') { exportStatsCSV(); return; }
+    // 班別代碼：記錄這次下載涵蓋的日期區間（用來提醒「核可後還沒下載」的換班）
+    if (reportType === 'shiftCode' && onCodeDownload && reportDays.length) onCodeDownload(reportDays[0].fullDate, reportDays[reportDays.length - 1].fullDate);
     const typeLabel = reportType === 'personDays' ? '人日數' : reportType === 'nightFee' ? '夜班費' : '班別代碼';
 
     let titleHeader = "台大醫院雲林分院藥劑部 班表";
@@ -2465,7 +2711,8 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
         <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xl shadow-inner">
           <button onClick={() => setReportType('personDays')} className={`px-4 py-1.5 rounded-lg text-xs font-black transition-all ${reportType === 'personDays' ? 'bg-white text-teal-600 shadow-md scale-105' : 'text-gray-400 hover:text-gray-600'}`}>人日數統計</button>
           <button onClick={() => setReportType('nightFee')} className={`px-4 py-1.5 rounded-lg text-xs font-black transition-all ${reportType === 'nightFee' ? 'bg-white text-indigo-600 shadow-md scale-105' : 'text-gray-400 hover:text-gray-600'}`}>夜班費</button>
-          <button onClick={() => setReportType('shiftCode')} className={`px-4 py-1.5 rounded-lg text-xs font-black transition-all ${reportType === 'shiftCode' ? 'bg-white text-blue-600 shadow-md scale-105' : 'text-gray-400 hover:text-gray-600'}`}>班別代碼(四周)</button>
+          <button onClick={() => setReportType('shiftCode')} className={`px-4 py-1.5 rounded-lg text-xs font-black transition-all ${reportType === 'shiftCode' ? 'bg-white text-blue-600 shadow-md scale-105' : 'text-gray-400 hover:text-gray-600'}`}>班別代碼(四周){pendingCodeSwaps.length > 0 && <span className="ml-1 inline-block w-2 h-2 rounded-full bg-red-500 align-middle"></span>}</button>
+          <button onClick={() => setReportType('shiftStats')} className={`px-4 py-1.5 rounded-lg text-xs font-black transition-all ${reportType === 'shiftStats' ? 'bg-white text-purple-600 shadow-md scale-105' : 'text-gray-400 hover:text-gray-600'}`}>班別統計</button>
         </div>
 
         <div className="flex items-center gap-3">
@@ -2485,13 +2732,28 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
             <button onClick={() => handleExportCSV('csv')} className="bg-teal-600 text-white px-3 py-1.5 rounded-xl text-xs font-black shadow-md hover:bg-teal-700">
               匯出 CSV
             </button>
-            <button onClick={() => handleExportCSV('excel')} className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl text-xs font-black shadow-md hover:bg-emerald-700">
+            {!isStatsMode && <button onClick={() => handleExportCSV('excel')} className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl text-xs font-black shadow-md hover:bg-emerald-700">
               匯出 Excel (帶顏色)
-            </button>
+            </button>}
           </div>
         </div>
       </div>
 
+      {isFourWeekMode && pendingCodeSwaps.length > 0 && (
+        <div className="bg-red-50 border-b-2 border-red-300 px-4 py-2 text-xs font-bold text-red-700">
+          <div className="font-black mb-1">⚠ 有 {pendingCodeSwaps.length} 筆已核可的換班，核可後還沒有下載涵蓋該日期的班別代碼（離換班日 3 天內或已過期）：</div>
+          <ul className="space-y-0.5">
+            {pendingCodeSwaps.map(({ req, dates }) => (
+              <li key={req.id}>
+                ‧ {dates.join('、')}｜{(req.participants || []).map(p => p.name).join('、') || '（參與者）'}
+                <span className="text-red-400 font-normal">（核可於 {req.approvedAt ? new Date(req.approvedAt).toLocaleString('zh-TW', { hour12: false }) : ''}）</span>
+              </li>
+            ))}
+          </ul>
+          <div className="mt-1 font-normal text-red-500">請將「起始日期」調整到涵蓋上述日期後，匯出一次班別代碼（CSV 或 Excel），提醒就會消失。</div>
+        </div>
+      )}
+      {isStatsMode ? statsBody : (
       <div className="flex-grow overflow-auto relative">
         <table className="w-full text-[12px] text-center border-separate border-spacing-0 table-fixed min-w-[1600px]">
           <thead className="sticky top-0 z-[50]">
@@ -2540,6 +2802,7 @@ const ManagementReportView = ({ currentMonth, employees, schedule, personDayRule
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 };
@@ -3278,6 +3541,9 @@ const monthlyColRef = collection(mainDocRef, 'monthlyData');
 const rotationDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'roster', 'rotation');
 const rotationLogColRef = collection(rotationDocRef, 'rotationLog');
 const rotationDraftRef = doc(db, 'artifacts', appId, 'public', 'data', 'roster', 'rotationDraft');
+// KPI 表、班別代碼下載紀錄（各自獨立文件，不動到 roster/main）
+const kpiDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'roster', 'kpi');
+const codeDownloadsRef = doc(db, 'artifacts', appId, 'public', 'data', 'roster', 'codeDownloads');
 const getMonthDocRef = (monthKey) => doc(monthlyColRef, monthKey);
 // 💡 給其他系統（例如分類系統）查詢「員編 -> 姓名」用的公開摘要文件，完全不含密碼等敏感資料。
 // 路徑跟 mainDocRef 同一層，appId 會跟著測試/正式環境自動切換，測試時不會動到正式資料。
@@ -3323,6 +3589,8 @@ const App = () => {
   const [holidays, setHolidays] = useState({ "2026-05-01": "勞動節" });
   const [personDayRules, setPersonDayRules] = useState(INITIAL_PERSON_DAY_RULES);
   const [schedule, setSchedule] = useState({});
+  const [kpiItems, setKpiItems] = useState(DEFAULT_KPI_ITEMS); // KPI 表（雲端沒有資料時先用預設值）
+  const [codeDL, setCodeDL] = useState({ loaded: false, since: '', logs: [] }); // 班別代碼下載紀錄（僅管理員）
   const [rotationDirty, setRotationDirty] = useState(false); // 班別輪序有尚未暫存／發布的變更
   const [cellColors, setCellColors] = useState({});
   // 💡 換班紀錄改為「按月份分組」儲存 ({ '2026-06': [...], '2026-07': [...] })，
@@ -3662,36 +3930,8 @@ const App = () => {
     if (hasMeta) await saveMeta(metaUpdates);
   };
 
-  // 💡 改用 Firebase Authentication（Email/密碼）。沒有登入者時自動匿名登入，公開頁面照常可看。
-  const [authUser, setAuthUser] = useState(null);
-  useEffect(() => {
-    let unsub = () => {};
-    (async () => {
-      await initAuthPersistence(auth); // 只保留在這個分頁，關閉分頁即登出（公用電腦）
-      unsub = onAuthStateChanged(auth, async (u) => {
-        setAuthUser(u);
-        if (!u) {
-          try { await signInAnonymously(auth); } catch (err) { console.warn('匿名登入失敗:', err); }
-        }
-      });
-    })();
-    return () => unsub();
-  }, []);
-
-  // 重新整理後恢復登入者；名冊變動時同步更新 currentUser（例如角色被調整、被刪除）
-  useEffect(() => {
-    if (!authUser || authUser.isAnonymous || !authUser.email) return;
-    const id = fromAuthEmail(authUser.email).toUpperCase();
-    const emp = employees.find(e => e.id === id && !e.isSeparator && !e.isNightClinic);
-    if (emp) {
-      setCurrentUser(emp);
-      setIsLoggedIn(true);
-    } else if (employees.length > 0) {
-      logoutEmployee(auth);
-      setIsLoggedIn(false);
-      setCurrentUser(null);
-    }
-  }, [authUser, employees]);
+  useEffect(() => {const initAuth = async () => { try {if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {await signInWithCustomToken(auth, __initial_auth_token);} else {await signInAnonymously(auth);}} catch (err) {console.warn("驗證不匹配:", err);await signInAnonymously(auth);}};initAuth();
+}, []);
 
   // 💡 監聽 meta 主文件 (員工/班別/假日/人日規則/換班紀錄/預假全域設定)
   useEffect(() => {
@@ -3855,6 +4095,70 @@ const App = () => {
     return days;
   }, [currentMonth, holidays]);
 
+  // ---- KPI 表：所有人讀取，只有管理員編輯 ----
+  useEffect(() => {
+    const unsub = onSnapshot(kpiDocRef, (snap) => {
+      if (snap.exists() && Array.isArray(snap.data().items)) setKpiItems(snap.data().items);
+      else setKpiItems(DEFAULT_KPI_ITEMS);
+    }, (err) => console.error('讀取 KPI 表失敗:', err));
+    return () => unsub();
+  }, []);
+  const updateKpiItems = async (items) => {
+    if (!(isLoggedIn && currentUser?.role === '0')) return;
+    setKpiItems(items);
+    try { await setDoc(kpiDocRef, { items, updatedAt: new Date().toISOString(), by: currentUser?.name || '' }); }
+    catch (err) { console.error('儲存 KPI 表失敗:', err); alert('KPI 表儲存失敗，可能是網路問題，請重新操作一次。'); }
+  };
+
+  // ---- 班別代碼下載紀錄（管理員）：記錄「何時下載了哪個區間」，用來提醒已核可的換班是否還沒下載 ----
+  const isAdminUser = isLoggedIn && currentUser?.role === '0';
+  useEffect(() => {
+    if (!isAdminUser) return;
+    const unsub = onSnapshot(codeDownloadsRef, async (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        setCodeDL({ loaded: true, since: d.since || '', logs: Array.isArray(d.logs) ? d.logs : [] });
+      } else {
+        // 第一次啟用：從現在開始追蹤（更早核可的換班沒有核可時間，不列入提醒）
+        try {
+          await runTransaction(db, async (tx) => {
+            const s2 = await tx.get(codeDownloadsRef);
+            if (!s2.exists()) tx.set(codeDownloadsRef, { since: new Date().toISOString(), logs: [] });
+          });
+        } catch (err) { console.error('建立下載紀錄失敗:', err); }
+      }
+    }, (err) => console.error('讀取下載紀錄失敗:', err));
+    return () => unsub();
+  }, [isAdminUser]);
+  const recordCodeDownload = async (fromDate, toDate) => {
+    if (!isAdminUser) return;
+    try {
+      await runTransaction(db, async (tx) => {
+        const s2 = await tx.get(codeDownloadsRef);
+        const d = s2.exists() ? s2.data() : { since: new Date().toISOString(), logs: [] };
+        const logs = [...(d.logs || []), { at: new Date().toISOString(), from: fromDate, to: toDate, by: currentUser?.name || '' }].slice(-200);
+        tx.set(codeDownloadsRef, { since: d.since || new Date().toISOString(), logs });
+      });
+    } catch (err) { console.error('記錄下載失敗:', err); }
+  };
+  // 已核可、但「核可之後沒有下載過涵蓋該日期的班別代碼」，且離換班日只剩 3 天內（或已過期）的換班
+  const todayStr = localDateStr(new Date());
+  const pendingCodeSwaps = useMemo(() => {
+    if (!isAdminUser || !codeDL.loaded || !codeDL.since) return [];
+    const limit = new Date(); limit.setDate(limit.getDate() + 3);
+    const limitStr = localDateStr(limit);
+    const out = [];
+    swapRequests.forEach(r => {
+      if (r.status !== 'Approved' || !r.approvedAt || r.approvedAt < codeDL.since) return;
+      const uncovered = getSwapDates(r).filter(d => !codeDL.logs.some(l => l.at >= r.approvedAt && l.from <= d && d <= l.to));
+      const due = uncovered.filter(d => d <= limitStr).sort();
+      if (due.length) out.push({ req: r, dates: due });
+    });
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdminUser, codeDL, swapRequests, todayStr]);
+  const reportDot = pendingCodeSwaps.length > 0;
+
   const handlePageChange = (p) => {
     if (currentPage === 'rotation' && rotationDirty && p !== 'rotation') {
       if (!window.confirm('班別輪序有尚未「暫存」或「儲存（公布）」的變更，離開後會遺失。\n確定要離開嗎？')) return;
@@ -3871,11 +4175,41 @@ const App = () => {
   };
 
 const handleLoginAction = async (id, pwd) => {
-  // 💡 改用 Firebase Authentication：帳號 = 員編@ylh.gov.tw，密碼在背後自動補字串（短密碼也能用）。
-  // 首次登入（或管理員在主控台刪除帳號後）輸入的密碼，會自動成為新密碼。
-  const loginResult = await loginEmployee({ auth, db, mainDocRef, empId: id, pwd });
-  if (!loginResult.ok) { alert(loginResult.msg || "登入失敗。"); return; }
-  if (loginResult.firstTime) alert("已完成首次登入，剛才輸入的密碼就是您的密碼，請牢記。");
+  const emp = employees.find(e => e.id === id);
+  if (!emp) { alert("無此員編權限。"); return; }
+  if (getCampus(emp) === '虎尾') { alert("此帳號屬於虎尾院區，目前未開放登入系統。"); return; }
+
+  // 💡 修正核心：不再依賴「本地可能過期的 employees 陣列」判斷密碼，
+  // 一律用 transaction 讀取雲端當下最新的那一筆資料來驗證/設定密碼，
+  // 這樣即使有其他人剛好也在修改別的員工資料，也不會互相干擾、更不會讓密碼「無端變動」。
+  let loginResult = null;
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(mainDocRef);
+      const latestEmployees = (snap.exists() && snap.data().employees) ? snap.data().employees : employees;
+      const latestEmp = latestEmployees.find(e => e.id === id);
+      if (!latestEmp) { loginResult = { ok: false, msg: "無此員編權限。" }; return; }
+      if (getCampus(latestEmp) === '虎尾') { loginResult = { ok: false, msg: "此帳號屬於虎尾院區，目前未開放登入系統。" }; return; }
+
+      if (latestEmp.password === "" || latestEmp.password === pwd) {
+        if (latestEmp.password === "" && pwd !== "") {
+          // 首次登入自動設定密碼：只更新這一位員工，其餘人完全不受影響
+          const nextEmployees = latestEmployees.map(e => e.id === latestEmp.id ? { ...e, password: pwd } : e);
+          tx.set(mainDocRef, { employees: nextEmployees }, { merge: true });
+          loginResult = { ok: true, emp: { ...latestEmp, password: pwd } };
+        } else {
+          loginResult = { ok: true, emp: latestEmp };
+        }
+      } else {
+        loginResult = { ok: false, msg: "密碼錯誤！" };
+      }
+    });
+  } catch (error) {
+    console.error("登入 Transaction 失敗:", error);
+    loginResult = { ok: false, msg: "登入時發生錯誤，請重新嘗試。" };
+  }
+
+  if (!loginResult || !loginResult.ok) { alert(loginResult?.msg || "登入失敗。"); return; }
 
   setCurrentUser(loginResult.emp);
   setIsLoggedIn(true);
@@ -4152,7 +4486,7 @@ const handleRecordAction = async (req, action) => {
             });
           });
 
-          const nextSwapList = latestSwapList.map(r => r.id === req.id ? { ...r, status: 'Approved' } : r).map(r => cleanBundleData(r));
+          const nextSwapList = latestSwapList.map(r => r.id === req.id ? { ...r, status: 'Approved', approvedAt: new Date().toISOString() } : r).map(r => cleanBundleData(r));
 
           // 💡 分流寫入：schedule 只存到「目標月份自己的文件」；換班紀錄只更新這一筆申請所屬的月份文件
           // 若兩者剛好是同一份月份文件，合併成一次 tx.set，避免對同一份文件寫入兩次
@@ -4328,10 +4662,11 @@ const handleParticipantApprove = (reqId) => {
         handlePageChange={handlePageChange} 
         isLoggedIn={isLoggedIn} 
         currentUser={currentUser} 
-        handleLogout={async ()=>{ await logoutEmployee(auth); setIsLoggedIn(false); setCurrentUser(null); setCurrentPage('home');}} 
+        handleLogout={()=>{setIsLoggedIn(false); setCurrentUser(null); setCurrentPage('home');}} 
         exportScheduleCSV={exportScheduleCSV} 
         swapRequests={swapRequests} 
         isDirty={isDirty}
+        reportDot={reportDot}
       />
       <main className="flex-grow flex flex-col overflow-hidden">
         {(() => {
@@ -4349,14 +4684,14 @@ const handleParticipantApprove = (reqId) => {
           switch (currentPage) {
             case 'home': return <ScheduleTableView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} cellColors={cellColors} daysInMonth={daysInMonth} swapRequests={swapRequests} currentPage={currentPage} currentUser={currentUser} />;
             case 'rotation': return <RotationView rotationDocRef={rotationDocRef} rotationLogColRef={rotationLogColRef} rotationDraftRef={rotationDraftRef} schedule={schedule} setRotationDirty={setRotationDirty} currentUser={currentUser} isAdmin={isLoggedIn && currentUser?.role === '0'} employees={employees} activeEmployees={activeEmployees} currentMonth={currentMonth} shiftTimeTable={shiftTimeTable} />;
-            case 'shiftTimes': return <ShiftTimeTableView shiftTimeTable={shiftTimeTable} updateShiftTimeTable={updateShiftTimeTable} isAdmin={isLoggedIn && currentUser?.role === '0'} />;
-            case 'account': return <AccountManagementView employees={employees} updateEmployees={updateEmployees} setDeleteTarget={setDeleteTarget} currentUser={currentUser} mainDocRef={mainDocRef} onExportFullBackup={handleExportFullBackup} onImportFullBackup={handleImportFullBackup} />;
+            case 'shiftTimes': return <ShiftTimeTableView shiftTimeTable={shiftTimeTable} updateShiftTimeTable={updateShiftTimeTable} isAdmin={isLoggedIn && currentUser?.role === '0'} kpiItems={kpiItems} updateKpiItems={updateKpiItems} />;
+            case 'account': return <AccountManagementView employees={employees} updateEmployees={updateEmployees} setDeleteTarget={setDeleteTarget} onExportFullBackup={handleExportFullBackup} onImportFullBackup={handleImportFullBackup} />;
             case 'shifts': return <ShiftsManagementView shifts={shifts} updateShifts={updateShifts} holidays={holidays} updateHolidays={updateHolidays} setDeleteShiftTarget={setDeleteShiftTarget} personDayRules={personDayRules} updatePersonDayRules={updatePersonDayRules} />;
             case 'swap': return <ScheduleTableView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} cellColors={cellColors} daysInMonth={daysInMonth} onCellClick={handleSwapApply} swapRequests={swapRequests} currentPage={currentPage} currentUser={currentUser} swapTarget={swapTarget} handleSwapBack={handleSwapBack} isCycleEnd={isCycleEnd}/>;
             case 'records': return <RecordsView currentUser={currentUser} swapRequests={swapRequests} onAction={handleRecordAction} onApprove={handleParticipantApprove} setRejectingReq={setRejectingReq} schedule={schedule} currentMonth={currentMonth} />;
             case 'leave':  return  <PreLeaveView currentMonth={currentMonth} employees={activeEmployees} daysInMonth={daysInMonth} currentUser={currentUser} schedule={schedule} setSchedule={setSchedule} preLeaveData={preLeaveData} setPreLeaveData={setPreLeaveData} savePreLeaveMonth={savePreLeaveMonth} saveMetaPreLeave={saveMetaPreLeave} saveScheduleMonth={saveScheduleMonth} saveMonthDoc={saveMonthDoc} runLotteryTransaction={runLotteryTransaction} resetMonthDraw={resetMonthDraw} restorePreUnlockBackup={restorePreUnlockBackup} />;
             case 'schedule': return <SchedulingView currentMonth={currentMonth} employees={activeEmployees} daysInMonth={daysInMonth} schedule={schedule} setSchedule={setSchedule} cellColors={cellColors} setCellColors={setCellColors} shifts={shifts} exportScheduleCSV={exportScheduleCSV} setCurrentPage={setCurrentPage} setIsDirty={setIsDirty} saveScheduleMonth={saveScheduleMonth} saveCellColorsMonth={saveCellColorsMonth} preLeaveData={preLeaveData} setPreLeaveData={setPreLeaveData} savePreLeaveMonth={savePreLeaveMonth} isAdmin={currentUser?.role === '0'} isMonthDrawn={(preLeaveData.drawnMonths || []).includes(currentMonth)} /> ;
-            case 'report': return <ManagementReportView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} personDayRules={personDayRules} holidays={holidays} shifts={shifts} cellColors={cellColors}/>;
+            case 'report': return <ManagementReportView currentMonth={currentMonth} employees={activeEmployees} schedule={schedule} personDayRules={personDayRules} holidays={holidays} shifts={shifts} cellColors={cellColors} kpiItems={kpiItems} pendingCodeSwaps={pendingCodeSwaps} onCodeDownload={recordCodeDownload}/>;
             case 'login': {
               return <LoginPage employees={employees} onLogin={handleLoginAction} />;
             }
@@ -4510,7 +4845,6 @@ const LoginPage = ({ employees, onLogin }) => {
             <button onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-4 text-gray-400">{showPassword ? <Eye size={18}/> : <EyeOff size={18}/>}</button>
           </div>
           <button onClick={triggerLogin} className="w-full bg-blue-600 text-white p-3 rounded-2xl font-black shadow transition-all transform active:scale-95">進入系統</button>
-          <div className="text-xs text-gray-400 font-bold pt-1">忘記密碼？請聯絡門診組長</div>
         </div>
       </div>
       <div className="mt-12 text-[11px] text-gray-400 font-bold tracking-wider">© 2026 NTUH Yunlin Pharmacy - V1.11</div>
